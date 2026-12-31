@@ -66,7 +66,7 @@ struct dm_motor_data {
 	float target_radps;
 	float target_torque;
 
-	int16_t RAWangle;
+	uint16_t RAWangle;
 	int16_t RAWrpm;
 	int16_t RAWtorque;
 

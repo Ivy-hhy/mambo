@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -132,6 +133,7 @@ struct motor_controller {
 };
 
 extern struct motor_controller ctrl_structs[];
+extern struct k_work dm_rx_data_handle;
 void dji_tx_handler(struct k_work *work);
 void lk_tx_data_handler(struct k_work *work);
 
@@ -1467,6 +1469,110 @@ static void verify_clear_error_requested_policy(const struct device *dev, const 
 	driver_motor_control(dev, CLEAR_ERROR);
 	expect_requested_enabled(dev, expected_requested_enabled, name);
 	driver_motor_control(dev, DISABLE_MOTOR);
+}
+
+static void read_dm_frame(const struct can_frame *frame, motor_status_t *status)
+{
+	struct k_work_sync sync;
+
+	sim_emit_frame(DEVICE_DT_GET(DT_NODELABEL(fake_can)), frame);
+	k_work_flush(&dm_rx_data_handle, &sync);
+	zassert_ok(motor_get(DM_DEV, status));
+}
+
+ZTEST(motor_driver_sim, test_dm_feedback_torque_uses_all_12_bits)
+{
+	struct can_frame frame = {
+		.id = DM_RX_ID,
+		.dlc = SIM_CAN_DLEN,
+		.data = {DM_TX_ID, 0x7f, 0xff, 0x55, 0x55, 0x55, 30, 31},
+	};
+	motor_status_t status = {0};
+
+	/* With t_max = 12, 0x555 and 0xaaa map to exactly -4 and +4 N·m. */
+	read_dm_frame(&frame, &status);
+	zassert_within(status.torque, -4.0f, 0.0001f);
+
+	frame.data[4] = 0x5a;
+	frame.data[5] = 0xaa;
+	read_dm_frame(&frame, &status);
+	zassert_within(status.torque, 4.0f, 0.0001f);
+	zassert_within(status.rpm, RADPS2RPM(-12.5f / 3.0f), 0.001f);
+
+	frame.data[5]++;
+	read_dm_frame(&frame, &status);
+	zassert_within(status.torque, 4.0f + 24.0f / 4095.0f, 0.0001f);
+	zassert_equal(status.torque_limit[0], -12.0f);
+	zassert_equal(status.torque_limit[1], 12.0f);
+}
+
+ZTEST(motor_driver_sim, test_dm_feedback_position_crosses_midpoint)
+{
+	struct can_frame frame = {
+		.id = DM_RX_ID,
+		.dlc = SIM_CAN_DLEN,
+		.data = {DM_TX_ID, 0x7f, 0xff, 0x80, 0x07, 0xff, 30, 31},
+	};
+	motor_status_t status = {0};
+
+	read_dm_frame(&frame, &status);
+	zassert_within(status.angle, -0.01093f, 0.0001f);
+	zassert_within(status.torque, -12.0f / 4095.0f, 0.0001f);
+	frame.data[1] = 0x80;
+	frame.data[2] = 0;
+	frame.data[4] = 0x08;
+	frame.data[5] = 0;
+	read_dm_frame(&frame, &status);
+	zassert_within(status.angle, 0.01093f, 0.0001f);
+	zassert_within(status.torque, 12.0f / 4095.0f, 0.0001f);
+}
+
+ZTEST(motor_driver_sim, test_dm_rejects_incomplete_feedback)
+{
+	struct can_frame frame = {
+		.id = DM_RX_ID,
+		.dlc = 5,
+		.data = {DM_TX_ID, 0x80, 0, 0x80, 0x0f},
+	};
+	motor_status_t status = {0};
+
+	force_motor_offline(DM_DEV);
+	read_dm_frame(&frame, &status);
+	zassert_false(status.online);
+	frame.dlc = SIM_CAN_DLEN;
+	frame.flags = CAN_FRAME_RTR;
+	read_dm_frame(&frame, &status);
+	zassert_false(status.online);
+}
+
+ZTEST(motor_driver_sim, test_dm_mit_rejects_nonfinite_torque)
+{
+	uint32_t start = sim_current_tx_count();
+
+	zassert_equal(motor_set_mit(DM_DEV, 0.0f, 0.0f, NAN), -EINVAL);
+	zassert_equal(motor_set_mit(DM_DEV, 0.0f, 0.0f, INFINITY), -EINVAL);
+	zassert_false(sim_tx_seen_since(start, match_dm_tx));
+}
+
+ZTEST(motor_driver_sim, test_dm_mit_torque_does_not_overwrite_damping)
+{
+	const float torques[] = {-4.0f, 4.0f, 15.0f, -15.0f};
+	const uint16_t codes[] = {0x555, 0xaaa, 0xfff, 0x000};
+	uint8_t payload[CAN_MAX_DLEN];
+	uint32_t start = sim_current_tx_count();
+	uint32_t previous_match = UINT32_MAX;
+
+	expected_dm_mit(0.0f, payload);
+	for (size_t i = 0; i < ARRAY_SIZE(torques); i++) {
+		uint32_t set_at_ms = k_uptime_get_32();
+
+		zassert_ok(motor_set_mit(DM_DEV, 0.0f, 0.0f, torques[i]));
+		payload[6] = codes[i] >> 8;
+		payload[7] = codes[i] & 0xff;
+		expect_payload_sequence_step("DM torque", match_dm_tx, DM_TX_ID, CAN_STD_ID_MASK,
+					     payload, set_at_ms, emit_dm_feedback, CONTROL_LATENCY_MS,
+					     &start, &previous_match);
+	}
 }
 
 ZTEST(motor_driver_sim, test_request_reply_motor_drivers)

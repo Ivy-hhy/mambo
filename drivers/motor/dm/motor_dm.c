@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -253,7 +254,7 @@ int dm_get(const struct device *dev, motor_status_t *status)
 	status->sum_angle = data->delta_deg_sum;
 	status->speed_limit[0] = cfg->v_max;
 	status->speed_limit[1] = cfg->v_max;
-	status->torque_limit[0] = cfg->t_max;
+	status->torque_limit[0] = -cfg->t_max;
 	status->torque_limit[1] = cfg->t_max;
 	status->online = data->common.link.online;
 	status->enabled = data->enabled;
@@ -266,9 +267,9 @@ static void dm_rx_handler(const struct device *can_dev, struct can_frame *frame,
 	const struct device *dev = user_data;
 	struct dm_motor_data *data = dev->data;
 	const struct dm_motor_config *cfg = dev->config;
-	uint8_t motor_id = frame->data[0] & 0x0F;
 
-	if (motor_id != (cfg->common.tx_id & 0x0F)) {
+	if (frame->dlc != 8U || (frame->flags & CAN_FRAME_RTR) != 0U ||
+	    (frame->data[0] & 0x0F) != (cfg->common.tx_id & 0x0F)) {
 		return;
 	}
 
@@ -279,7 +280,7 @@ static void dm_rx_handler(const struct device *can_dev, struct can_frame *frame,
 	data->enabled = data->err & 1;
 	data->RAWangle = (frame->data[1] << 8) | (frame->data[2]);
 	data->RAWrpm = (frame->data[3] << 4) | (frame->data[4] >> 4);
-	data->RAWtorque = (frame->data[4] & 0xF) << 8;
+	data->RAWtorque = ((frame->data[4] & 0x0F) << 8) | frame->data[5];
 	data->update = true;
 
 	motor_link_observe_reply(dev, &data->common.link);
@@ -397,6 +398,7 @@ static void dm_apply_controller_mode(const struct device *dev, enum motor_mode m
 int dm_set(const struct device *dev, motor_setpoint_t *status)
 {
 	struct dm_motor_data *data = dev->data;
+	const struct dm_motor_config *cfg = dev->config;
 	motor_controller_info_t controller = {0};
 	enum motor_mode previous_mode = data->common.mode;
 	uint8_t previous_controller_id = data->common.controller_id;
@@ -407,19 +409,23 @@ int dm_set(const struct device *dev, motor_setpoint_t *status)
 		motor_stats_inc(MOTOR_STAT_UNSUPPORTED_MODE);
 		return ret;
 	}
-	if (status->target != MOTOR_TARGET_NONE) {
-		data->common.controller_id = status->controller_id;
-	} else {
+	if (status->target == MOTOR_TARGET_NONE) {
 		return 0;
 	}
+	if (status->mode == MIT && !isfinite(status->torque)) {
+		return -EINVAL;
+	}
+	data->common.controller_id = status->controller_id;
 
 	if (status->mode == MIT) {
 		data->common.target = MOTOR_TARGET_POSITION;
 		data->target_angle = status->angle / (RAD2DEG);
 		data->target_radps = RPM2RADPS(status->rpm);
-		data->target_torque = status->torque;
-		// data->params.k_p = 0;
-		// data->params.k_d = 0;
+		/* The upper nibble of byte 6 belongs to Kd, not the 12-bit torque. */
+		data->target_torque = CLAMP(status->torque, -cfg->t_max, cfg->t_max);
+		if (data->target_torque != status->torque) {
+			motor_stats_inc(MOTOR_STAT_LIMIT_CLAMP);
+		}
 	} else if (status->mode == PV) {
 		if (status->target != MOTOR_TARGET_NONE &&
 		    status->target != MOTOR_TARGET_POSITION) {

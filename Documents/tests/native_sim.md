@@ -211,6 +211,12 @@ ares.native_sim.wheel_chassis
 
 ### 打包、顺序与延迟
 
+#### DM 力矩编解码
+
+用模拟 CAN 帧验证 DM 反馈的 12 位力矩、相邻量化值、速度字段和 16 位位置过零。
+短帧和远程帧不能使电机上线。MIT 下发用例检查正负力矩、超量程饱和时的 Kd 字段，
+以及拒绝非有限力矩。测试节点的 `t_max = "12.0"` 只用于协议测试。
+
 #### 发送顺序和打包验证
 
 测试：`test_continuous_command_packing_order_and_latency`
